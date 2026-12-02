@@ -1,0 +1,155 @@
+/**** Start of imports. If edited, may not auto-convert in the playground. ****/
+var geometry = /* color: #98ff00 */ee.Geometry.MultiPoint(),
+    geometry2 = 
+    /* color: #0b4a8b */
+    /* locked: true */
+    ee.Geometry.MultiPoint();
+/***** End of imports. If edited, may not auto-convert in the playground. *****/
+// NDTI = (B4 - B3) / (B4 + B3) - Callao - AÑO 2018
+// Área de estudio: asset ESTUDIO_CALLAO
+var ANIOS = [2018]; // para seguir la plantilla: [2018, 2019]
+var estudio = ee.FeatureCollection('projects/practica-505116/assets/ESTUDIO_CALLAO');
+var AOI = estudio.geometry();
+var control = ee.Geometry.Rectangle([-77.330, -12.100, -77.300, -12.070], null, false); // mar abierto
+
+// ===============================
+// 1. Cargar colección Sentinel-2
+// ===============================
+function limpiar(img) {
+  var scl = img.select('SCL');
+  // quita saturados, sombras, nubes y cirros
+  var ok = scl.neq(1).and(scl.neq(3)).and(scl.neq(8)).and(scl.neq(9)).and(scl.neq(10));
+  return img.select(['B3', 'B4', 'B8']).multiply(0.0001).toFloat().updateMask(ok);
+}
+
+var coleccion = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+  .filterBounds(AOI.union(control, 1))
+  .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20));
+
+var vacio = ee.Image.constant([0, 0, 0]).rename(['B3', 'B4', 'B8'])
+  .toFloat().updateMask(ee.Image(0));
+
+// ===============================
+// 2-5. NDWI, máscara de agua y NDTI
+// ===============================
+function ndtiAgua(imagen) {
+  var ndwi = imagen.normalizedDifference(['B3', 'B8']);
+  var watermask = ndwi.gt(0);
+  return imagen.normalizedDifference(['B4', 'B3']).rename('NDTI')
+    .updateMask(watermask);
+}
+
+var anual = ee.ImageCollection(ANIOS.map(function (a) {
+  return coleccion.filterDate(a + '-01-01', (a + 1) + '-01-01').map(limpiar);
+}).reduce(function (x, y) { return x.merge(y); })).median();
+
+var ndwi = anual.normalizedDifference(['B3', 'B8']).rename('NDWI');
+var watermask = ndwi.gt(0).rename('watermask');
+var clipndti = ndtiAgua(anual);
+
+// ===============================
+// 6. Visualización
+// ===============================
+Map.addLayer(ndwi.clip(AOI), {min: -1, max: 1, palette: ['white', 'blue']}, 'NDWI', false);
+Map.addLayer(watermask.clip(AOI), {palette: ['black', 'cyan']}, 'Máscara de agua', false);
+Map.addLayer(clipndti.clip(AOI), {
+  min: -0.4, max: 0.1,
+  palette: ['#0000FF', '#0066FF', '#00CCFF', '#00FFCC', '#00FF66',
+            '#66FF00', '#CCFF00', '#FFCC00', '#FF6600', '#FF0000']
+}, 'Turbidez NDTI 2018');
+Map.addLayer(control, {color: 'yellow'}, 'Control mar abierto');
+Map.addLayer(estudio.style({color: 'red', fillColor: '00000000'}), {}, 'ESTUDIO_CALLAO');
+print('Área del polígono (km2)', AOI.area(1).divide(1e6));
+print('¿El control se cruza con el área de estudio?', AOI.intersects(control, 1));
+
+// ===============================
+// 7. Centrar mapa
+// ===============================
+Map.centerObject(AOI, 12);
+
+// ===============================
+// 8. Valores mensuales (Mann-Whitney)
+// ===============================
+var filas = [];
+ANIOS.forEach(function (a) {
+  for (var m = 1; m <= 12; m++) {
+    var ini = ee.Date.fromYMD(a, m, 1);
+    var col = coleccion.filterDate(ini, ini.advance(1, 'month'));
+    var mes = ndtiAgua(col.map(limpiar).merge(ee.ImageCollection([vacio])).median());
+    [['zona', AOI], ['control', control]].forEach(function (s) {
+      var r = mes.reduceRegion({
+        reducer: ee.Reducer.mean().combine(ee.Reducer.count(), '', true),
+        geometry: s[1], scale: 10, maxPixels: 1e9});
+      filas.push(ee.Feature(null, {sitio: s[0], fecha: ini.format('YYYY-MM'),
+        n_escenas: col.size(), ndti: r.get('NDTI_mean'), n_pix: r.get('NDTI_count')}));
+    });
+  }
+});
+
+var tabla = ee.FeatureCollection(filas);
+var validos = tabla.filter(ee.Filter.gte('n_pix', 1000));
+[['ZONA DE ESTUDIO', 'zona'], ['MAR ABIERTO', 'control']].forEach(function (s) {
+  var v = validos.filter(ee.Filter.eq('sitio', s[1]));
+  print(s[0] + ' 2018 - NDTI medio', v.aggregate_mean('ndti'));
+  print(s[0] + ' 2018 - meses válidos', v.size());
+});
+
+// ===============================
+// 9. Exportar (pestaña Tasks)
+// ===============================
+Export.table.toDrive({collection: tabla, description: 'ndti_mensual_2018',
+  fileFormat: 'CSV', selectors: ['sitio', 'fecha', 'n_escenas', 'ndti', 'n_pix']});
+Export.image.toDrive({image: clipndti.clip(AOI).toFloat(), description: 'ndti_2018',
+  region: AOI, scale: 10, crs: 'EPSG:4326', maxPixels: 1e9});
+
+// ===============================
+// 10. Clasificación NDTI (5 rangos)
+// ===============================
+var clases = ee.Image(1)
+  .where(clipndti.gte(-0.30), 2)
+  .where(clipndti.gte(-0.20), 3)
+  .where(clipndti.gte(-0.10), 4)
+  .where(clipndti.gte(0), 5)
+  .updateMask(clipndti.mask())
+  .rename('clase').toInt().clip(AOI);
+
+var colores = ['0000FF', '00CCFF', 'FFFF00', 'FF8000', 'FF0000'];
+var nombres = ee.List(['Muy baja', 'Baja', 'Media', 'Alta', 'Muy alta']);
+var rangos = ee.List(['< -0.30', '-0.30 a -0.20', '-0.20 a -0.10', '-0.10 a 0', '>= 0']);
+
+Map.addLayer(clases, {min: 1, max: 5, palette: colores}, 'Clases raster 2018');
+
+// ===============================
+// 11. Raster a vector
+// ===============================
+var vectores = clases.reduceToVectors({
+  geometry: AOI, crs: 'EPSG:32718', scale: 10,
+  geometryType: 'polygon', eightConnected: false,
+  labelProperty: 'clase', maxPixels: 1e10, tileScale: 4
+}).map(function (f) {
+  var i = ee.Number(f.get('clase')).subtract(1);
+  return f.set({nivel: nombres.get(i), rango: rangos.get(i), anio: 2018,
+                area_km2: f.geometry().area(1).divide(1e6)});
+});
+
+colores.forEach(function (color, i) {
+  Map.addLayer(vectores.filter(ee.Filter.eq('clase', i + 1))
+    .style({color: color, fillColor: color + 'AA', width: 1}),
+    {}, 'Vector clase ' + (i + 1));
+});
+
+// Superficie por clase (km2)
+var areas = ee.Image.pixelArea().divide(1e6).addBands(clases)
+  .reduceRegion({
+    reducer: ee.Reducer.sum().group({groupField: 1, groupName: 'clase'}),
+    geometry: AOI, scale: 10, maxPixels: 1e10, tileScale: 4});
+print('Área por clase 2018 (km2)', areas.get('groups'));
+
+// ===============================
+// 12. Exportar vector (SHP) y raster
+// ===============================
+Export.table.toDrive({collection: vectores, description: 'clases_vector_2018',
+  fileFormat: 'SHP',
+  selectors: ['clase', 'nivel', 'rango', 'anio', 'area_km2']});
+Export.image.toDrive({image: clases.toByte(), description: 'clases_raster_2018',
+  region: AOI, scale: 10, crs: 'EPSG:32718', maxPixels: 1e10});
